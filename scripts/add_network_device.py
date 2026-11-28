@@ -29,6 +29,7 @@ from dcim.choices import DeviceStatusChoices # RackFaceChoices
 from dcim.models.cables import CableTermination
 
 from ipam.models import IPAddress, Prefix
+from ipam.utils import get_next_available_prefix
 from ipam.choices import IPAddressStatusChoices
 
 from tenancy.models import Tenant
@@ -37,8 +38,6 @@ import ipaddress
 import netaddr
 from decimal import Decimal, InvalidOperation
 import re
-import os
-import pynetbox
 
 RACK_FACE_CHOICES = (
     ("front", "Front"),
@@ -392,33 +391,26 @@ class CommissionDevice(Script):
             return val.id
         return None
     
-    def _allocate_next_child_31(self, parent: Prefix):
-        import os
-        import pynetbox
-    
-        nb = pynetbox.api(
-            os.getenv("NETBOX_URL", "https://192.168.0.105:8443"),
-            token=os.getenv("NETBOX_TOKEN", "ba5478e72306fa893c9671382479ce52b49b9790"),
-        )
-        nb.http_session.verify = False
-    
-        parent_api = nb.ipam.prefixes.get(parent.id)
-        if not parent_api:
-            raise AbortScript(f"Unable to retrieve parent prefix {parent.prefix} ({parent.id})")
-    
-        payload = {
-            "prefix_length": 31,
-            "description": f"Allocated under {parent.prefix}",
-            "site": self._safe_id(parent.site),
-            "vrf": self._safe_id(parent.vrf),
-            "tenant": self._safe_id(parent.tenant),
-        }
-    
-        new = parent_api.available_prefixes.create(payload)
-        if not new:
+    def _allocate_next_child_31(self, parent: Prefix) -> Prefix:
+        """
+        Allocate the next available /31 child Prefix under `parent`, using the
+        same helper as NetBox's available-prefixes API. Runs inside the script's
+        transaction, so a dry run (commit unchecked) leaves nothing behind.
+        """
+        cidr = get_next_available_prefix(parent.get_available_prefixes(), 31)
+        if not cidr:
             raise AbortScript(f"No /31 prefixes available under {parent.prefix}")
-    
-        return Prefix.objects.get(id=new.id)    
+
+        child = Prefix(
+            prefix=cidr,
+            scope=parent.scope,
+            vrf=parent.vrf,
+            tenant=parent.tenant,
+            description=f"Allocated under {parent.prefix}",
+        )
+        child.full_clean()
+        child.save()
+        return child
 
     def _parse_device_ids(self, text: str):
         """
