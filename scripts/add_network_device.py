@@ -249,6 +249,9 @@ class CommissionDevice(Script):
         "spine-a-uplink",
         "spine-b-uplink",
         "vpc-peerlink",
+        "leaf-access",
+        "leaf-cpe",
+        "leaf-wan",
     }
 
     MGMT_LABEL = "oob-mgmt"
@@ -356,6 +359,30 @@ class CommissionDevice(Script):
     def _ip_at_offset(self, prefix: Prefix, offset: int) -> str:
         ip = netaddr.IPAddress(prefix.prefix.first + offset, prefix.prefix.version)
         return f"{ip}/{prefix.prefix.prefixlen}"
+
+    def _peer_31_other_half(self, peer: Interface, parent: Prefix):
+        """
+        If `peer` already has a /31 IP inside `parent` (same VRF), return
+        ("<other IP>/31", <the /31 network>). Returns None to allocate a new /31.
+        """
+        for ip in peer.ip_addresses.all():
+            net = ip.address.cidr
+            if ip.address.prefixlen != 31 or ip.vrf_id != parent.vrf_id:
+                continue
+            if net not in parent.prefix:
+                self.log_warning(
+                    f"Peer {peer.device.name}/{peer.name} has {ip.address}, which is outside "
+                    f"{parent.prefix}; allocating a new /31 instead."
+                )
+                return None
+            other = net[1] if ip.address.ip == net[0] else net[0]
+            if IPAddress.objects.filter(address__net_host=str(other), vrf=parent.vrf).exists():
+                self.log_warning(
+                    f"Other half of peer /31 {net} ({other}) is already in use; allocating a new /31 instead."
+                )
+                return None
+            return f"{other}/31", net
+        return None
 
     def _allocate_next_ip(self, prefix: Prefix) -> str:
         ip = prefix.get_first_available_ip()
@@ -698,6 +725,8 @@ class CommissionDevice(Script):
                     )
                 return f"Dry-run complete for {len(device_ids)} device(s)."
 
+            # Phase 1: create and rack every device, so patch-plan lines can point at any
+            # device in this run regardless of order
             created = []
             for idx, did in enumerate(device_ids):
                 p_rack, p_pos = placements[did]
@@ -708,16 +737,86 @@ class CommissionDevice(Script):
                     for (r_pk, u) in units_by_id.get(later, [])
                     if p_rack and r_pk == p_rack.pk
                 ]
-                device = self._commission_device(
-                    data, names[did], mappings_by_id[did], p_rack, p_pos, reserved
+                created.append(self._create_device(data, names[did], p_rack, p_pos, reserved))
+
+            # Phase 2: create all cables
+            peers = {}
+            for did, device in zip(device_ids, created):
+                peers.update(
+                    self._cable_from_patch_plan(
+                        device, mappings_by_id[did], site, data["enforce_patch_plan_site_match"]
+                    )
                 )
-                created.append(device.name)
 
-            return f"Commissioning complete for {len(created)} device(s): {', '.join(created)}."
+            # Phase 3: allocate IPs; /31 ends share a subnet with their cabled peer
+            for device in created:
+                self._allocate_ips(data, device, peers)
 
-    def _commission_device(
-        self, data, composed_name: str, mappings, rack=None, rack_position=None, reserved=()
+            return (
+                f"Commissioning complete for {len(created)} device(s): "
+                f"{', '.join(d.name for d in created)}."
+            )
+
+    def _cable_from_patch_plan(self, device: Device, mappings, site: Site, enforce_site_match: bool):
+        """
+        Create the cables in `mappings` for `device`.
+        Returns {iface.pk: peer_iface} for both ends, so /31 allocation can reuse the peer's subnet.
+        """
+        peers = {}
+        if mappings:
+            a_if_by_name = {i.name: i for i in device.interfaces.all()}
+
+            for a_name, b_dev_name, b_if_name in mappings:
+                a_iface = a_if_by_name.get(a_name)
+                if not a_iface:
+                    raise AbortScript(
+                        f"A-side interface '{a_name}' not found on new device '{device.name}'. "
+                        "Check the interface name matches exactly in NetBox."
+                    )
+
+                b_dev = Device.objects.filter(name=b_dev_name).first()
+                if not b_dev:
+                    raise AbortScript(f"B-side device '{b_dev_name}' not found in NetBox.")
+
+                if enforce_site_match and b_dev.site_id != site.id:
+                    raise AbortScript(
+                        f"B-side device '{b_dev.name}' is in site '{b_dev.site}', not '{site}'."
+                    )
+
+                b_iface = Interface.objects.filter(device=b_dev, name=b_if_name).first()
+                if not b_iface:
+                    raise AbortScript(
+                        f"B-side interface '{b_if_name}' not found on device '{b_dev.name}'. "
+                        "Check interface name matches exactly in NetBox."
+                    )
+
+                a_label = self._normalize(getattr(a_iface, "label", None))
+
+                # Update descriptions/enabled flags on both sides (before cabling)
+                self._set_iface_desc_and_enable(
+                    iface=b_iface,
+                    device_name=a_iface.device.name,
+                    port_name=a_iface.name,
+                    label=a_label,
+                )
+                self._set_iface_desc_and_enable(
+                    iface=a_iface,
+                    device_name=b_iface.device.name,
+                    port_name=b_iface.name,
+                    label=a_label,
+                )
+
+                # Create cable (raises if any side in-use)
+                self._create_cable(a_iface, b_iface)
+                peers[a_iface.pk] = b_iface
+                peers[b_iface.pk] = a_iface
+
+        return peers
+
+    def _create_device(
+        self, data, composed_name: str, rack=None, rack_position=None, reserved=()
     ) -> Device:
+        """Phase 1: create the device (interfaces come from the DeviceType) and rack it."""
         site = data["site"]
         tenant = data["tenant"]
         device_type = data["device_type"]
@@ -725,7 +824,6 @@ class CommissionDevice(Script):
         platform = data.get("platform")
         status = data["status"]
         rack_face = data["rack_face"]
-        enforce_site_match = data["enforce_patch_plan_site_match"]
 
         # Create device (interfaces from DeviceType templates are instantiated on save)
         device = Device(
@@ -773,12 +871,22 @@ class CommissionDevice(Script):
                 self._auto_place_in_rack(device, rack, rack_face, reserved)
 
         # Discover newly-instantiated interfaces
-        interfaces = list(device.interfaces.all())
-        if not interfaces:
+        if not device.interfaces.exists():
             raise AbortScript(
                 "No interfaces found on device after creation. "
                 "Check that the Device Type has interface templates defined."
             )
+
+        return device
+
+    def _allocate_ips(self, data, device: Device, peers) -> None:
+        """
+        Phase 3: assign /32 and /31 IPs. Runs after all cables exist, so a /31 interface
+        whose peer already has a /31 takes the other half of it.
+        """
+        site = data["site"]
+        tenant = data["tenant"]
+        interfaces = list(device.interfaces.all())
 
         single_ip_labels = set(self.SINGLE_IP_LABELS)
         subnet_31_labels = set(self.SUBNET_31_LABELS)
@@ -851,29 +959,36 @@ class CommissionDevice(Script):
             # /31 allocation for label-tag-matched uplinks
             if label in subnet_31_labels:
                 parent = self._find_site_prefix_by_tag(site, label)
-                child = self._allocate_next_child_31(parent)
-                addr2 = self._allocate_next_ip(child)
-                # First usable IP from the /31 (network + 1)
-                net = ipaddress.ip_network(str(child.prefix))
-                hosts = list(net.hosts())
-                if len(hosts) < 1:
-                    raise AbortScript(f"Allocated /31 {child.prefix} has no usable host IPs.")
+                peer = peers.get(iface.pk)
+                reused = self._peer_31_other_half(peer, parent) if peer else None
 
-                first_ip = str(hosts[0])
+                if reused:
+                    addr2, net31 = reused
+                else:
+                    child = self._allocate_next_child_31(parent)
+                    addr2 = self._allocate_next_ip(child)
+                    net31 = child.prefix
 
                 ip_obj = IPAddress(
                     address=addr2,
-                    vrf=child.vrf,
-                    tenant=tenant or child.tenant,
+                    vrf=parent.vrf,
+                    tenant=tenant or parent.tenant,
                     status=IPAddressStatusChoices.STATUS_ACTIVE,
                     assigned_object=iface,
                 )
                 ip_obj.full_clean()
                 ip_obj.save()
 
-                self.log_success(
-                    f"Allocated {child.prefix} under {parent.prefix} and assigned {first_ip} to {device.name}/{iface.name} (label={label})"
-                )
+                if reused:
+                    self.log_success(
+                        f"Assigned {ip_obj.address} to {device.name}/{iface.name} (label={label}), "
+                        f"sharing {net31} with {peer.device.name}/{peer.name}"
+                    )
+                else:
+                    self.log_success(
+                        f"Allocated {net31} under {parent.prefix} and assigned {ip_obj.address} "
+                        f"to {device.name}/{iface.name} (label={label})"
+                    )
 
                 ifaces_processed += 1
                 continue
@@ -898,51 +1013,3 @@ class CommissionDevice(Script):
                 f"{', '.join(sorted(single_ip_labels | subnet_31_labels))}"
             )
 
-        # Optional cabling via patch plan (mappings already filtered to this device)
-        if mappings:
-            a_if_by_name = {i.name: i for i in device.interfaces.all()}
-
-            for a_name, b_dev_name, b_if_name in mappings:
-                a_iface = a_if_by_name.get(a_name)
-                if not a_iface:
-                    raise AbortScript(
-                        f"A-side interface '{a_name}' not found on new device '{device.name}'. "
-                        "Check the interface name matches exactly in NetBox."
-                    )
-
-                b_dev = Device.objects.filter(name=b_dev_name).first()
-                if not b_dev:
-                    raise AbortScript(f"B-side device '{b_dev_name}' not found in NetBox.")
-
-                if enforce_site_match and b_dev.site_id != site.id:
-                    raise AbortScript(
-                        f"B-side device '{b_dev.name}' is in site '{b_dev.site}', not '{site}'."
-                    )
-
-                b_iface = Interface.objects.filter(device=b_dev, name=b_if_name).first()
-                if not b_iface:
-                    raise AbortScript(
-                        f"B-side interface '{b_if_name}' not found on device '{b_dev.name}'. "
-                        "Check interface name matches exactly in NetBox."
-                    )
-
-                a_label = self._normalize(getattr(a_iface, "label", None))
-
-                # Update descriptions/enabled flags on both sides (before cabling)
-                self._set_iface_desc_and_enable(
-                    iface=b_iface,
-                    device_name=a_iface.device.name,
-                    port_name=a_iface.name,
-                    label=a_label,
-                )
-                self._set_iface_desc_and_enable(
-                    iface=a_iface,
-                    device_name=b_iface.device.name,
-                    port_name=b_iface.name,
-                    label=a_label,
-                )
-
-                # Create cable (raises if any side in-use)
-                self._create_cable(a_iface, b_iface)
-
-        return device
