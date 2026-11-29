@@ -7,7 +7,7 @@ operator choose a serial and a device, and writes the serial to the device. The 
 ZTP attempt of that device then matches it. No plugin is required.
 
 NetBox container environment:
-    ZTP_CONTROLLER_URL          e.g. http://10.10.10.5:8080 (the controller Nginx)
+    ZTP_CONTROLLER_URL          e.g. http://10.10.10.1 (controller Nginx on ZTP_BIND_ADDRESS)
     ZTP_UNKNOWN_DEVICES_TOKEN   same value as the controller's ZTP_UNKNOWN_DEVICES_TOKEN
     ZTP_CONTROLLER_VERIFY_TLS   "false" to skip TLS verification for a lab https URL
 
